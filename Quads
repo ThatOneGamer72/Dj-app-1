@@ -1,0 +1,336 @@
+<!doctype html>
+
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>DJ Canvas Sandbox (Standalone)</title>
+  <style>
+    html,body{height:100%;margin:0;background:#0b0b0d;color:#e6e6e6;font-family:Inter,system-ui,Arial}
+    canvas{display:block;background:linear-gradient(180deg,#111,#071018);margin:0 auto}
+    #info{padding:10px;font-size:13px;text-align:center}
+    .hidden{display:none}
+    footer{padding:8px;text-align:center;font-size:12px;color:#9aa}
+    a{color:#6cf}
+  </style>
+</head>
+<body>
+  <div id="info">DJ Canvas Sandbox — load 2 to 4 audio files and try the decks. (Use Chrome/Edge/Firefox)</div>
+  <canvas id="ui" width="1200" height="700"></canvas>
+  <footer>Tip: drag audio files onto a deck area or click the 'Load' button on a deck. Works from local files.</footer>  <!-- hidden file inputs used for loading local files -->  <input id="file0" type="file" accept="audio/*" class="hidden">
+  <input id="file1" type="file" accept="audio/*" class="hidden">
+  <input id="file2" type="file" accept="audio/*" class="hidden">
+  <input id="file3" type="file" accept="audio/*" class="hidden">  <script>
+  // DJ Canvas Sandbox - single-file HTML
+  // Features: load up to 4 tracks, per-deck volume, play/pause, loop, loop in/out, slicer, master crossfader
+
+  const canvas = document.getElementById('ui');
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+
+  // Audio setup
+  let AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  const ac = new AudioContextClass();
+  const masterGain = ac.createGain();
+  masterGain.gain.value = 0.9;
+  masterGain.connect(ac.destination);
+
+  class Deck {
+    constructor(i,x,y,w,h){
+      this.i=i; this.x=x; this.y=y; this.w=w; this.h=h;
+      this.buffer=null; this.source=null; this.playing=false;
+      this.startTime=0; this.pauseOffset=0; // seconds
+      this.gain = ac.createGain(); this.gain.gain.value=1;
+      this.gain.connect(masterGain);
+      this.loop=false; this.loopStart=0; this.loopEnd=4;
+      this.slicer=false; this.sliceSize=0.25; // seconds
+      this.slicerInterval=null;
+      this.requestedPlay=false;
+      this.color = ['#ff6b6b','#6bd7ff','#9bff6b','#f4b86f'][i%4];
+      this.wavePeaks = null; // for basic waveform visualization
+      this.dragging=false;
+    }
+    async loadFile(file){
+      const ab = await file.arrayBuffer();
+      this.buffer = await ac.decodeAudioData(ab.slice(0));
+      // reset playback state
+      this.pauseOffset = 0; this.playing=false; this.loopStart=0;
+      this.loopEnd = Math.max(1,Math.min(8,this.buffer.duration));
+      this.computePeaks();
+      draw();
+    }
+    computePeaks(){
+      if(!this.buffer) return;
+      const channelData = this.buffer.getChannelData(0);
+      const step = Math.max(1, Math.floor(channelData.length / (this.w/2)));
+      const peaks = [];
+      for(let i=0;i<channelData.length;i+=step) peaks.push(Math.abs(channelData[i]));
+      this.wavePeaks = peaks;
+    }
+    _createSource(offset=0){
+      if(!this.buffer) return null;
+      const src = ac.createBufferSource();
+      src.buffer = this.buffer;
+      src.connect(this.gain);
+      src.onended = ()=>{ if(!this.loop) { this.playing=false; draw(); } };
+      return src;
+    }
+    play(){
+      if(!this.buffer) return;
+      if(this.playing) return;
+      const src = this._createSource();
+      const offset = this.pauseOffset % this.buffer.duration;
+      src.start(0, offset);
+      this.startTime = ac.currentTime - offset;
+      this.source = src; this.playing = true;
+      if(this.loop){
+        // stop current and start a looping source for the loop region
+        this.source.stop();
+        const loopSrc = this._createSource();
+        loopSrc.loop = true; loopSrc.loopStart = this.loopStart; loopSrc.loopEnd = this.loopEnd;
+        loopSrc.start(0, this.loopStart);
+        this.source = loopSrc; this.startTime = ac.currentTime - this.loopStart; this.playing=true;
+      }
+      draw();
+    }
+    pause(){
+      if(!this.source) return;
+      // compute offset
+      this.pauseOffset = (ac.currentTime - this.startTime) % (this.buffer ? this.buffer.duration : 0);
+      try{ this.source.stop(); }catch(e){}
+      this.source = null; this.playing=false; draw();
+    }
+    stop(){
+      if(this.source){ try{ this.source.stop(); }catch(e){} }
+      this.source=null; this.playing=false; this.pauseOffset=0; draw();
+    }
+    setVolume(v){ this.gain.gain.value = v; }
+    toggleLoop(){ this.loop = !this.loop; if(this.playing) { this.stop(); this.play(); } }
+    setLoopStart(s){ this.loopStart = Math.max(0, Math.min(s, this.buffer ? this.buffer.duration : s)); }
+    setLoopEnd(s){ this.loopEnd = Math.max(this.loopStart+0.05, Math.min(s, this.buffer ? this.buffer.duration : s)); }
+    startSlicer(){
+      if(!this.buffer) return;
+      this.slicer = true; this._slicerLoop();
+    }
+    stopSlicer(){ this.slicer=false; if(this.slicerInterval) { clearTimeout(this.slicerInterval); this.slicerInterval=null; } }
+    _slicerLoop(){
+      if(!this.slicer || !this.buffer) return;
+      // play a short slice from current playhead
+      const sliceNode = this._createSource();
+      const playhead = (this.playing ? (ac.currentTime - this.startTime) : this.pauseOffset) % this.buffer.duration;
+      const sliceLength = Math.min(this.sliceSize, this.buffer.duration);
+      sliceNode.start(0, playhead, sliceLength);
+      // schedule next slice after sliceSize (creates stutter/repeat effect)
+      this.slicerInterval = setTimeout(()=>this._slicerLoop(), Math.floor(this.sliceSize*1000));
+    }
+    getPlayhead(){
+      if(!this.buffer) return 0;
+      if(this.playing) return (ac.currentTime - this.startTime) % this.buffer.duration;
+      return this.pauseOffset % this.buffer.duration;
+    }
+  }
+
+  // create 4 decks, layout 2x2
+  const decks = [];
+  const margin = 20; const deckW = (w - margin*3)/2; const deckH = (h - 180 - margin*3)/2;
+  for(let i=0;i<4;i++){
+    const col = i%2; const row = Math.floor(i/2);
+    const x = margin + col*(deckW+margin); const y = margin + row*(deckH+margin);
+    decks.push(new Deck(i,x,y,deckW,deckH));
+  }
+
+  // connect file inputs
+  const files = [document.getElementById('file0'),document.getElementById('file1'),document.getElementById('file2'),document.getElementById('file3')];
+  files.forEach((el, i)=> el.addEventListener('change', async e=>{ const f=e.target.files[0]; if(f) await decks[i].loadFile(f); }));
+
+  // Drag and drop support
+  canvas.addEventListener('dragover', (e)=>{ e.preventDefault(); });
+  canvas.addEventListener('drop', async (e)=>{
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect(); const x = e.clientX-rect.left, y=e.clientY-rect.top;
+    for(let i=0;i<e.dataTransfer.files.length && i<4;i++){
+      // drop each file on nearest deck
+      const file = e.dataTransfer.files[i];
+      // find deck under pointer for first file, otherwise fill sequentially
+      if(i===0){ const deck = decks.find(d=> x>=d.x && x<=d.x+d.w && y>=d.y && y<=d.y+d.h) || decks[0]; await deck.loadFile(file); }
+      else { await decks[i].loadFile(e.dataTransfer.files[i]); }
+    }
+  });
+
+  // UI/interaction state
+  let mouseDown = false; let activeControl = null;
+
+  canvas.addEventListener('mousedown', (e)=>{
+    const pos = localPos(e);
+    mouseDown = true; activeControl = hitTest(pos.x,pos.y);
+    if(activeControl){ handleControlDown(activeControl, pos); }
+  });
+  canvas.addEventListener('mouseup', (e)=>{ mouseDown=false; activeControl=null; });
+  canvas.addEventListener('mousemove', (e)=>{ if(!mouseDown) return; const pos=localPos(e); if(activeControl) handleControlMove(activeControl,pos); });
+
+  // keyboard shortcuts
+  window.addEventListener('keydown', (e)=>{
+    if(e.code === 'Space'){ e.preventDefault(); decks.forEach(d=> d.playing?d.pause():d.play()); draw(); }
+  });
+
+  function localPos(e){ const r=canvas.getBoundingClientRect(); return {x: (e.clientX-r.left)*(canvas.width/r.width), y: (e.clientY-r.top)*(canvas.height/r.height)}; }
+
+  // hit testing for buttons/sliders
+  function hitTest(x,y){
+    // check each deck's controls
+    for(const d of decks){
+      // load button
+      const btn = controlPositions(d).load;
+      if(pointInRect(x,y,btn)) return {type:'load',deck:d};
+      const play = controlPositions(d).play;
+      if(pointInRect(x,y,play)) return {type:'play',deck:d};
+      const vol = controlPositions(d).vol;
+      if(pointInRect(x,y,vol)) return {type:'vol',deck:d};
+      const loopBtn = controlPositions(d).loop;
+      if(pointInRect(x,y,loopBtn)) return {type:'loop',deck:d};
+      const slicerBtn = controlPositions(d).slicer;
+      if(pointInRect(x,y,slicerBtn)) return {type:'slicer',deck:d};
+      const loopStart = controlPositions(d).loopStart;
+      const loopEnd = controlPositions(d).loopEnd;
+      if(pointInRect(x,y,loopStart)) return {type:'loopStart',deck:d};
+      if(pointInRect(x,y,loopEnd)) return {type:'loopEnd',deck:d};
+    }
+    // master crossfader
+    const cf = masterCrossPos();
+    if(pointInRect(x,y,cf.box)) return {type:'crossfader'};
+    return null;
+  }
+  function pointInRect(x,y,r){ return x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h; }
+
+  function handleControlDown(ctrl,pos){
+    if(ctrl.type==='load'){ files[ctrl.deck.i].click(); }
+    else if(ctrl.type==='play'){ if(ctrl.deck.playing) ctrl.deck.pause(); else ctrl.deck.play(); }
+    else if(ctrl.type==='vol'){ ctrl.deck.dragging=true; handleControlMove(ctrl,pos); }
+    else if(ctrl.type==='loop'){ ctrl.deck.toggleLoop(); }
+    else if(ctrl.type==='slicer'){ if(ctrl.deck.slicer) ctrl.deck.stopSlicer(); else ctrl.deck.startSlicer(); }
+    else if(ctrl.type==='loopStart' || ctrl.type==='loopEnd'){ ctrl.deck.draggingLoop = ctrl.type; handleControlMove(ctrl,pos); }
+    else if(ctrl.type==='crossfader'){ activeControl = {type:'crossfader',x:pos.x}; handleControlMove(activeControl,pos); }
+    draw();
+  }
+  function handleControlMove(ctrl,pos){
+    if(ctrl.type==='vol'){ const r=controlPositions(ctrl.deck).vol; const v = 1 - Math.max(0,Math.min(1, (pos.x - r.x)/r.w )); ctrl.deck.setVolume(v); draw(); }
+    else if(ctrl.type==='loopStart'){ const t = screenToTime(ctrl.deck,pos.x); ctrl.deck.setLoopStart(t); if(ctrl.deck.loop && ctrl.deck.playing){ ctrl.deck.stop(); ctrl.deck.play(); } draw(); }
+    else if(ctrl.type==='loopEnd'){ const t = screenToTime(ctrl.deck,pos.x); ctrl.deck.setLoopEnd(t); if(ctrl.deck.loop && ctrl.deck.playing){ ctrl.deck.stop(); ctrl.deck.play(); } draw(); }
+    else if(ctrl.type==='crossfader'){ const cf = masterCrossPos().box; const x = Math.max(cf.x, Math.min(cf.x+cf.w, pos.x)); const norm = (x-cf.x)/cf.w; // 0..1
+      // apply crossfade between deck0/1 as left/right blend
+      const left = Math.cos(norm*Math.PI/2); const right = Math.cos((1-norm)*Math.PI/2);
+      decks[0].setVolume(left); decks[1].setVolume(right); draw(); }
+  }
+
+  function screenToTime(deck,x){ const px = Math.max(deck.x+10, Math.min(deck.x+deck.w-10, x)); const rel = (px - (deck.x+10)) / (deck.w-20); return rel * (deck.buffer ? deck.buffer.duration : 8); }
+
+  function controlPositions(deck){
+    const pad = 12; const bx = deck.x+10; const by = deck.y + deck.h - 84;
+    return {
+      load: {x: bx, y: by, w:64, h:28},
+      play: {x: bx+74, y: by, w:64, h:28},
+      vol: {x: bx, y: by+40, w:deck.w-20, h:16},
+      loop: {x: bx + deck.w - 140, y: by, w:64, h:28},
+      slicer: {x: bx + deck.w - 72, y: by, w:64, h:28},
+      loopStart: {x: deck.x+10, y: deck.y+deck.h-120, w:10, h:36},
+      loopEnd: {x: deck.x+deck.w-20, y: deck.y+deck.h-120, w:10, h:36}
+    };
+  }
+
+  function masterCrossPos(){ return {box: {x: w/2 - 160, y: h-120, w:320, h:34}}; }
+
+  // draw loop waveform & UI
+  function draw(){
+    ctx.clearRect(0,0,w,h);
+    // background
+    const g = ctx.createLinearGradient(0,0,0,h); g.addColorStop(0,'#071018'); g.addColorStop(1,'#04050a'); ctx.fillStyle=g; ctx.fillRect(0,0,w,h);
+
+    // draw each deck
+    for(const d of decks){ drawDeck(d); }
+
+    // master area
+    ctx.fillStyle = '#0b0f14'; ctx.fillRect(w/2-170, h-160, 340, 120);
+    ctx.strokeStyle = '#234'; ctx.lineWidth=1; ctx.strokeRect(w/2-170, h-160, 340, 120);
+    // crossfader
+    const cf = masterCrossPos().box; ctx.fillStyle='#122'; ctx.fillRect(cf.x,cf.y,cf.w,cf.h);
+    ctx.fillStyle='#8fb'; ctx.fillRect(cf.x+cf.w*0.48, cf.y+4, cf.w*0.04, cf.h-8);
+    ctx.fillStyle='#9aa'; ctx.font='13px sans-serif'; ctx.fillText('Crossfader (decks 0↔1)', cf.x, cf.y-8);
+
+    // help text
+    ctx.fillStyle='#9aa'; ctx.font='12px sans-serif'; ctx.fillText('Space: Play/Pause all | Drag files onto a deck or click Load', 20, h-30);
+  }
+
+  function drawDeck(d){
+    // deck box
+    ctx.fillStyle = '#07121a'; ctx.fillRect(d.x,d.y,d.w,d.h);
+    ctx.strokeStyle = '#0f2130'; ctx.strokeRect(d.x,d.y,d.w,d.h);
+
+    // title
+    ctx.fillStyle = d.color; ctx.font='18px sans-serif'; ctx.fillText('Deck '+(d.i+1), d.x+12, d.y+28);
+
+    // waveform area
+    const wfX = d.x+10, wfY = d.y+40, wfW = d.w-20, wfH = d.h-160;
+    ctx.fillStyle = '#041018'; ctx.fillRect(wfX,wfY,wfW,wfH);
+    ctx.strokeStyle = '#022'; ctx.strokeRect(wfX,wfY,wfW,wfH);
+
+    // draw waveform peaks if present
+    if(d.wavePeaks){
+      const peaks = d.wavePeaks; const step = wfW / peaks.length;
+      ctx.fillStyle = d.color; ctx.globalAlpha = 0.9;
+      for(let i=0;i<peaks.length;i++){ const hgt = peaks[i]*wfH*0.9; ctx.fillRect(wfX + i*step, wfY + (wfH-hgt)/2, Math.max(1,step*0.9), hgt); }
+      ctx.globalAlpha = 1;
+    } else {
+      // placeholder
+      ctx.fillStyle='#06121a'; ctx.fillRect(wfX+10,wfY+10,wfW-20,wfH-20);
+      ctx.fillStyle='#244'; ctx.font='12px sans-serif'; ctx.fillText('No file loaded', wfX+16, wfY + wfH/2);
+    }
+
+    // loop region overlay
+    if(d.buffer){
+      const ls = d.loopStart/d.buffer.duration; const le = d.loopEnd/d.buffer.duration;
+      const px1 = wfX + ls*wfW; const px2 = wfX + le*wfW; ctx.fillStyle = 'rgba(200,200,100,0.12)'; ctx.fillRect(px1, wfY, px2-px1, wfH);
+      // draw loop start/end handles
+      ctx.fillStyle='#ffd'; ctx.fillRect(px1-2, wfY + wfH - 36, 8, 36); ctx.fillRect(px2-6, wfY + wfH - 36, 8, 36);
+    }
+
+    // controls
+    const cp = controlPositions(d);
+    // load button
+    roundRect(ctx, cp.load.x, cp.load.y, cp.load.w, cp.load.h, 6); ctx.fillStyle='#1a2'; ctx.fill(); ctx.fillStyle='#002'; ctx.font='14px sans-serif'; ctx.fillText('Load', cp.load.x+14, cp.load.y+19);
+    // play
+    roundRect(ctx, cp.play.x, cp.play.y, cp.play.w, cp.play.h, 6); ctx.fillStyle=d.playing? '#f54' : '#2a6'; ctx.fill(); ctx.fillStyle='#001'; ctx.fillText(d.playing? 'Pause':'Play', cp.play.x+12, cp.play.y+19);
+    // loop
+    roundRect(ctx, cp.loop.x, cp.loop.y, cp.loop.w, cp.loop.h, 6); ctx.fillStyle=d.loop? '#ffb' : '#344'; ctx.fill(); ctx.fillStyle='#001'; ctx.fillText('Loop', cp.loop.x+12, cp.loop.y+19);
+    // slicer
+    roundRect(ctx, cp.slicer.x, cp.slicer.y, cp.slicer.w, cp.slicer.h, 6); ctx.fillStyle=d.slicer? '#ffd' : '#334'; ctx.fill(); ctx.fillStyle='#001'; ctx.fillText('Slicer', cp.slicer.x+8, cp.slicer.y+19);
+
+    // volume slider
+    ctx.fillStyle='#022'; ctx.fillRect(cp.vol.x, cp.vol.y, cp.vol.w, cp.vol.h); ctx.fillStyle='#9ab';
+    const vol = d.gain.gain.value; ctx.fillRect(cp.vol.x, cp.vol.y, cp.vol.w * (1-vol), cp.vol.h);
+    ctx.strokeStyle='#113'; ctx.strokeRect(cp.vol.x, cp.vol.y, cp.vol.w, cp.vol.h);
+
+    // loop start/end labels
+    ctx.fillStyle='#9aa'; ctx.font='12px sans-serif'; ctx.fillText('LoopStart', cp.loopStart.x - 6, cp.loopStart.y - 6); ctx.fillText('LoopEnd', cp.loopEnd.x - 20, cp.loopEnd.y - 6);
+
+    // playhead
+    if(d.buffer){ const ph = d.getPlayhead()/d.buffer.duration; const px = wfX + ph*wfW; ctx.strokeStyle='#fff'; ctx.beginPath(); ctx.moveTo(px, wfY); ctx.lineTo(px, wfY+wfH); ctx.stroke(); }
+
+    // basic info
+    ctx.fillStyle='#9aa'; ctx.font='12px sans-serif'; const dur = d.buffer? formatTime(d.buffer.duration): '--:--'; ctx.fillText('Duration: '+dur, d.x+12, d.y + d.h - 6);
+  }
+
+  function formatTime(s){ if(!s) return '0:00'; const m = Math.floor(s/60); const sec = Math.floor(s%60).toString().padStart(2,'0'); return m+':'+sec; }
+
+  function roundRect(ctx,x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+  // initial draw
+  draw();
+
+  // small animation tick to update playheads
+  setInterval(()=>{ draw(); }, 100);
+
+  // expose simple API to console for testing
+  window.__dj = { decks, ac };
+
+  </script></body>
+</html>
